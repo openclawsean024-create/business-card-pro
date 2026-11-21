@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { Field } from "./Common";
 import { X } from "lucide-react";
@@ -66,6 +66,12 @@ export function ContactFormModal({ contact, onClose, ocrEngine }: ContactFormMod
   // GOAL.md M1 AC-002：OCR 只預填表單，使用者按下「確認並儲存」才會呼叫 addContact
   const [ocr, setOcr] = useState<OcrPreview | null>(null);
   const values: Record<OcrFieldKey, string> = { name, company, title, phone, email };
+  // 辨識途中使用者可能手動輸入或清空欄位：記下改過的欄位，結果回來時以最新表單值判斷
+  const latest = useRef({ values, ocr });
+  useEffect(() => {
+    latest.current = { values: { name, company, title, phone, email }, ocr };
+  }, [name, company, title, phone, email, ocr]);
+  const touched = useRef(new Set<OcrFieldKey>());
   const setters: Record<OcrFieldKey, (v: string) => void> = {
     name: setName,
     company: setCompany,
@@ -75,12 +81,14 @@ export function ContactFormModal({ contact, onClose, ocrEngine }: ContactFormMod
   };
 
   function applyOcr(parsed: ParsedCard) {
-    const previous = ocr?.filled ?? [];
+    const { values: current, ocr: currentOcr } = latest.current;
+    const previous = currentOcr?.filled ?? [];
     const filled: OcrFieldKey[] = [];
     let sum = 0;
     for (const key of OCR_FIELDS) {
       // 使用者自己輸入或改過的欄位一律保留；只動空白欄位與上一次 OCR 預填後沒改過的欄位
-      const untouched = values[key].trim() === "" || previous.includes(key);
+      // 使用者在 OCR 預填後又改過的欄位已從 filled 移除，所以 touched 只擋「自己輸入或清空過、且不是 OCR 預填」的欄位
+      const untouched = previous.includes(key) || (current[key].trim() === "" && !touched.current.has(key));
       if (!untouched) continue;
       const value = parsed.fields[key];
       if (!value) {
@@ -104,6 +112,7 @@ export function ContactFormModal({ contact, onClose, ocrEngine }: ContactFormMod
 
   /** 使用者改動欄位＝已確認該欄位，移除低信心標示 */
   function editField(key: OcrFieldKey, value: string) {
+    touched.current.add(key);
     setters[key](value);
     if (ocr && (ocr.low.includes(key) || ocr.filled.includes(key))) {
       setOcr({ ...ocr, low: ocr.low.filter((k) => k !== key), filled: ocr.filled.filter((k) => k !== key) });

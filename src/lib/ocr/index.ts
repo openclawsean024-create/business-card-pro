@@ -30,5 +30,5 @@ export async function recognizeCard(
   options: OcrRecognizeOptions = {},
 ): Promise<ParsedCard> {
   const result = await engine.recognize(image, options);
-  return parseCardHeuristic(result.text, { lines: result.lines });
+  return parseCardHeuristic(result.text, { lines: result.lines, pageConfidence: result.confidence });
 }

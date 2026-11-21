@@ -82,7 +82,7 @@ export function SettingsTab() {
                 const text = await file.text();
                 // 支援本 app 的 CSV、Google 聯絡人匯出的 Google CSV 與 vCard 3.0
                 const parsed = parseContactsFile(text);
-                const result = importContacts(parsed.contacts);
+                const result = importContacts(parsed.contacts, { matchValues: parsed.matchValues });
                 const skipped = parsed.skipped > 0 ? `；${parsed.skipped} 筆沒有姓名與公司已略過` : "";
                 alert(`${describeImport(result)}${skipped}`);
                 e.target.value = "";

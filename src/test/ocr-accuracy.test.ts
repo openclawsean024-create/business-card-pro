@@ -13,6 +13,7 @@ import {
   type OcrTruth,
 } from "@/lib/ocr/evaluate";
 import { digitsOnly } from "@/lib/ocr/normalize";
+import { imageCaseProblems, printedTextProblems, textCaseProblems } from "./ocr-fixture-rules";
 
 interface TextCase {
   id: string;
@@ -59,6 +60,38 @@ describe("AC-003: OCR 合成測試集的組成", () => {
       const domains = [...half.replace(/\s+/g, "").matchAll(/@([A-Za-z0-9.-]+)/g)].map((m) => m[1] ?? "");
       for (const d of domains) expect("example.com".startsWith(d) || d.startsWith("example.com"), `${c.id} ${d}`).toBe(true);
     }
+  });
+});
+
+// Codex 交叉審查（2026-11-22）後補的測試
+describe("AC-003: 測試集規則與獨立評估共用（Codex 審查 #10、#11）", () => {
+  it("AC-003: 文字層通過共用規則（筆數、類別、假資料、原始文字中的網域與電話）", () => {
+    expect(textCaseProblems(textCases)).toEqual([]);
+  });
+
+  it("AC-003: 影像層通過共用規則（≥30 張、每筆指向不同 PNG、printed 只含假資料）", () => {
+    const truths = readdirSync(join(FIXTURE_DIR, "images"))
+      .filter((f) => /^card-\d+\.json$/.test(f))
+      .map((f) => JSON.parse(readFileSync(join(FIXTURE_DIR, "images", f), "utf8")));
+    expect(imageCaseProblems(truths, readdirSync(join(FIXTURE_DIR, "images")))).toEqual([]);
+  });
+
+  it("AC-003: 只有一筆的測試集會被規則擋下（eval:ocr 不能用少量資料通過）", () => {
+    expect(textCaseProblems(textCases.slice(0, 1)).join("\n")).toMatch(/只有 1 筆/);
+  });
+
+  it("AC-003: 多筆 ground truth 指向同一張 PNG 會被擋下", () => {
+    const one = imageTruths[0]!;
+    const fake = Array.from({ length: 30 }, (_, i) => ({ ...one, id: `dup-${i}` }));
+    expect(imageCaseProblems(fake, [one.image]).join("\n")).toMatch(/重複的 PNG/);
+  });
+
+  it("AC-003: 原始文字中的非假資料網域與號碼會被擋下", () => {
+    expect(printedTextProblems("Email: a@example.com.invalid", "x")).not.toEqual([]);
+    expect(printedTextProblems("Email: a@exam\nple.org", "x")).not.toEqual([]);
+    expect(printedTextProblems("Email：ａ＠ｅｘａｍｐｌｅ．ｎｅｔ", "x")).not.toEqual([]);
+    expect(printedTextProblems("手機：0912-345-678", "x")).not.toEqual([]);
+    expect(printedTextProblems("電話：02-0000-0001 #15\n手機：0900-000-001\nEmail：t@exam\nple.com", "x")).toEqual([]);
   });
 });
 

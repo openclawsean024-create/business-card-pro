@@ -38,17 +38,38 @@ export interface MatchedPair {
   matchedBy: string;
 }
 
-/** 把本機與遠端聯絡人配對；每筆遠端最多配到一筆本機 */
+export type LinkLookup = (remoteId: string) => ID | null;
+
+/**
+ * 把本機與遠端聯絡人配對；每筆遠端最多配到一筆本機。
+ * 先用已同步過的對應（links），再用 Email／電話。
+ */
 export function pairContacts(
   local: Contact[],
   remote: RemoteContact[],
+  links: LinkLookup = () => null,
 ): { pairs: MatchedPair[]; localOnly: Contact[]; remoteOnly: RemoteContact[] } {
-  const index = new Map<string, RemoteContact>();
-  for (const r of remote) for (const key of matchKeys(r.fields)) if (!index.has(key)) index.set(key, r);
+  const active = local.filter((x) => x.status === "active");
+  const byId = new Map(active.map((c) => [c.id, c]));
   const used = new Set<string>();
+  const usedLocal = new Set<ID>();
   const pairs: MatchedPair[] = [];
+  for (const r of remote) {
+    const id = links(r.remoteId);
+    const c = id ? byId.get(id) : undefined;
+    if (!c || usedLocal.has(c.id)) continue;
+    used.add(r.remoteId);
+    usedLocal.add(c.id);
+    pairs.push({ local: c, remote: r, matchedBy: `link:${r.remoteId}` });
+  }
+  const index = new Map<string, RemoteContact>();
+  for (const r of remote) {
+    if (used.has(r.remoteId)) continue;
+    for (const key of matchKeys(r.fields)) if (!index.has(key)) index.set(key, r);
+  }
   const localOnly: Contact[] = [];
-  for (const c of local.filter((x) => x.status === "active")) {
+  for (const c of active) {
+    if (usedLocal.has(c.id)) continue;
     const key = matchKeys(fieldsOf(c.payload)).find((k) => index.has(k) && !used.has(index.get(k)!.remoteId));
     const r = key ? index.get(key) : undefined;
     if (!key || !r) {
@@ -74,9 +95,10 @@ export function detectConflicts(
   local: Contact[],
   remote: RemoteContact[],
   lastSyncedAt: ISODate | null,
+  links?: LinkLookup,
 ): SyncConflict[] {
   const conflicts: SyncConflict[] = [];
-  for (const { local: c, remote: r, matchedBy } of pairContacts(local, remote).pairs) {
+  for (const { local: c, remote: r, matchedBy } of pairContacts(local, remote, links).pairs) {
     const mine = fieldsOf(c.payload);
     const differingFields = diffFields(mine, r.fields);
     if (differingFields.length === 0) continue;
@@ -128,12 +150,18 @@ export interface SyncOutcome {
   conflicts: SyncConflict[];
 }
 
+/** listConflicts 等待期間本機資料一直變動時，最多重新讀取幾次 */
+const MAX_SNAPSHOT_RETRIES = 5;
+
 /**
  * 雙向同步一次：
- *   1. pull；配對本機與遠端；
+ *   1. pull；配對本機與遠端（先用已同步過的對應，再用 Email／電話）；
  *   2. 兩邊都改過 → 記入衝突，較新者勝；只有遠端改過 → 更新本機；
  *   3. 遠端獨有 → 經 store.importContacts 匯入（去重、遵守免費層上限）；
  *   4. push：本機獨有者新增到遠端、本機較新者更新遠端。
+ *
+ * 等待 provider 期間使用者可能編輯或刪除聯絡人：衝突判定完成後若本機資料已變，
+ * 以最新資料重新判定，確定「判定用的資料」與「要套用的資料」相同後，才同步地一次套用。
  */
 export async function syncContacts(
   provider: ContactSyncProvider,
@@ -141,15 +169,26 @@ export async function syncContacts(
   options: { now?: () => ISODate } = {},
 ): Promise<SyncOutcome> {
   const lastSyncedAt = provider.lastSyncedAt;
+  const links: LinkLookup = (remoteId) => provider.localIdFor(remoteId);
   const remote = await provider.pull();
-  const before = getStore().contacts;
-  const conflicts = await provider.listConflicts(before);
+
+  let before = getStore().contacts;
+  let conflicts: SyncConflict[] = [];
+  for (let attempt = 0; ; attempt++) {
+    conflicts = await provider.listConflicts(before);
+    const current = getStore().contacts;
+    if (current === before) break;
+    if (attempt + 1 >= MAX_SNAPSHOT_RETRIES) throw new Error("同步期間本機資料持續變動，請稍後再同步");
+    before = current;
+  }
   const remoteWins = new Set(conflicts.filter((c) => c.winner === "remote").map((c) => c.localId));
   const localWins = new Set(conflicts.filter((c) => c.winner === "local").map((c) => c.localId));
 
-  const { pairs, remoteOnly } = pairContacts(before, remote);
+  // 以下到 push 之前沒有 await：套用的就是剛才判定用的那份資料
+  const { pairs, remoteOnly } = pairContacts(before, remote, links);
   let updatedLocal = 0;
   for (const { local, remote: r } of pairs) {
+    provider.link(r.remoteId, local.id);
     if (diffFields(fieldsOf(local.payload), r.fields).length === 0) continue;
     const remoteChanged = changedSince(r.updatedAt, lastSyncedAt);
     const localChanged = changedSince(local.updatedAt, lastSyncedAt);
@@ -159,9 +198,15 @@ export async function syncContacts(
     if (result.ok) updatedLocal += 1;
   }
 
-  const pulled = getStore().importContacts(remoteOnly.map(remoteToContact));
+  const incoming = remoteOnly.map((r) => ({ remoteId: r.remoteId, contact: remoteToContact(r) }));
+  const pulled = getStore().importContacts(incoming.map((x) => x.contact));
+  const added = new Set(getStore().contacts.map((c) => c.id));
+  for (const { remoteId, contact } of incoming) if (added.has(contact.id)) provider.link(remoteId, contact.id);
+
+  // 同步時間取在 push 之前：push 等待期間的本機編輯 updatedAt 會晚於它，下次同步仍會推送
+  const syncedAt = (options.now ?? (() => new Date().toISOString()))();
   const pushed = await provider.push(getStore().contacts);
-  provider.markSynced((options.now ?? (() => new Date().toISOString()))());
+  provider.markSynced(syncedAt);
 
   return {
     provider: { id: provider.id, label: provider.label, isMock: provider.isMock },

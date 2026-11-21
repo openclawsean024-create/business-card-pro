@@ -18,6 +18,7 @@ import {
   type OcrEvalCase,
   type OcrTruth,
 } from "../../src/lib/ocr/evaluate";
+import { imageCaseProblems, type ImageFixtureCase } from "../../src/test/ocr-fixture-rules";
 
 interface ImageCase {
   id: string;
@@ -33,8 +34,11 @@ it("AC-003: OCR 影像層準確度達 GOAL.md 門檻", async () => {
   const cases = readdirSync(dir)
     .filter((f) => /^card-\d+\.json$/.test(f))
     .sort()
-    .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as ImageCase);
+    .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as ImageCase & ImageFixtureCase);
   expect(cases.length).toBeGreaterThanOrEqual(30);
+  const problems = imageCaseProblems(cases, readdirSync(dir));
+  if (problems.length > 0) console.log(`測試集不合規：\n  ${problems.join("\n  ")}`);
+  expect(problems).toEqual([]);
 
   const engine = createTesseractEngine({ workerOptions: { cachePath } });
   const evalCases: OcrEvalCase[] = [];

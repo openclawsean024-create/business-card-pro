@@ -78,8 +78,8 @@ describe("AC-004(a): 匯出 Google 聯絡人可匯入的 CSV", () => {
       company: "Organization Name",
       title: "Organization Title",
       phone: "Phone 1 - Value",
-      email: "E-mail 1 - Value",
-      address: "Address 1 - Formatted",
+      email: "Email 1 - Value",
+      address: "Address 1 - Street",
       website: "Website 1 - Value",
       notes: "Notes",
       tags: "Labels",
@@ -97,8 +97,8 @@ describe("AC-004(a): 匯出 Google 聯絡人可匯入的 CSV", () => {
     expect(cell("Organization Title")).toBe("業務經理");
     expect(cell("Phone 1 - Value")).toBe("0900-000-001");
     expect(cell("Phone 1 - Label")).toBe("Mobile");
-    expect(cell("E-mail 1 - Value")).toBe("test01@example.com");
-    expect(cell("Address 1 - Formatted")).toBe("100 台北市範例區測試路 1 號 2 樓");
+    expect(cell("Email 1 - Value")).toBe("test01@example.com");
+    expect(cell("Address 1 - Street")).toBe("100 台北市範例區測試路 1 號 2 樓");
     expect(cell("Website 1 - Value")).toBe("https://www.example.com");
     expect(cell("Notes")).toBe("展會認識, 想看「報價」\n第二行");
     expect(cell("Labels")).toBe("客戶 ::: 展會 ::: * myContacts");
@@ -284,5 +284,103 @@ describe("AC-004(c): 匯入時以 Email（小寫）或電話（只取數字）�
     // vCard 的兩筆（test01@、alex.chen@）都已存在
     expect(result.imported).toBe(0);
     expect(result.duplicates).toBe(2);
+  });
+});
+
+// Codex 交叉審查（2026-11-22）後補的測試
+/** Google 聯絡人官方匯入說明（support.google.com/contacts/answer/15147365，2026-11-22 查閱）列出的範本欄位 */
+const OFFICIAL_TEMPLATE = new RegExp(
+  "^(?:Name Prefix|First Name|Middle Name|Last Name|Name Suffix|Phonetic (?:First|Middle|Last) Name|Nickname|File as|" +
+    "(?:Email|Phone) \\d+ - (?:Label|Value)|" +
+    "Address \\d+ - (?:Label|Country|Street|Extended Address|City|Region|Postal Code|PO Box)|" +
+    "Organization (?:Name|Title|Department)|Birthday|(?:Event|Relation|Website|Custom Field) \\d+ - (?:Label|Value)|Notes|Labels)$",
+);
+
+describe("AC-004: 官方匯入範本欄位（Codex 審查 #2）", () => {
+  it("AC-004: 匯出的每個標頭都在官方範本欄位內", () => {
+    const [header] = parseCsvRows(exportGoogleCSV([contact()]));
+    expect(header!.filter((h) => !OFFICIAL_TEMPLATE.test(h))).toEqual([]);
+  });
+
+  it("AC-004: 只有官方範本欄位（Email／Address Street）的 CSV 會被辨識為 Google CSV 並正確讀入", () => {
+    const text = [
+      "First Name,Last Name,Email 1 - Value,Email 2 - Value,Address 1 - Street,Address 1 - City,Address 1 - Postal Code",
+      "小明,測試 王,test11@example.com,test11.alt@example.com,範例區測試路 1 號,台北市,100",
+    ].join("\r\n");
+    expect(isGoogleCSV(text)).toBe(true);
+    const parsed = parseContactsFile(text);
+    expect(parsed.format).toBe("google-csv");
+    expect(parsed.contacts).toHaveLength(1);
+    const p = parsed.contacts[0]!.payload;
+    expect(p.name).toBe("測試 王小明");
+    expect(p.email).toBe("test11@example.com");
+    expect(p.address).toBe("100 台北市 範例區測試路 1 號");
+  });
+
+  it("AC-004: 本 app 匯出的 Google CSV 讀回後欄位不變（往返）", () => {
+    const parsed = parseContactsFile(exportGoogleCSV([contact()]));
+    expect(parsed.format).toBe("google-csv");
+    const p = parsed.contacts[0]!.payload;
+    expect([p.name, p.company, p.title, p.phone, p.email, p.address, p.website, p.notes]).toEqual([
+      "測試 王小明", "範例科技股份有限公司", "業務經理", "0900-000-001", "test01@example.com",
+      "100 台北市範例區測試路 1 號 2 樓", "https://www.example.com", "展會認識, 想看「報價」\n第二行",
+    ]);
+    expect(p.tags).toEqual(["客戶", "展會"]);
+  });
+});
+
+describe("AC-004: 格式判斷（Codex 審查 #6）", () => {
+  it("AC-004: CSV 備註裡出現 BEGIN:VCARD 不會被當成 vCard", () => {
+    const text = 'First Name,Email 1 - Value,Notes\r\n測試 陳,test12@example.com,"Reference BEGIN:VCARD\nEND:VCARD"\r\n';
+    const parsed = parseContactsFile(text);
+    expect(parsed.format).toBe("google-csv");
+    expect(parsed.contacts).toHaveLength(1);
+    expect(parsed.contacts[0]!.payload.notes).toBe("Reference BEGIN:VCARD\nEND:VCARD");
+  });
+
+  it("AC-004: 開頭有 BOM 或空行的 vCard 仍判斷為 vCard", () => {
+    expect(parseContactsFile(`\uFEFF\r\n${fixture("google-export.vcf")}`).format).toBe("vcard");
+  });
+});
+
+describe("AC-004(c): 次要 Email／電話也參與去重（Codex 審查 #7）", () => {
+  const importFile = (text: string) => {
+    const parsed = parseContactsFile(text);
+    return useStore.getState().importContacts(parsed.contacts, { matchValues: parsed.matchValues });
+  };
+
+  beforeEach(() => {
+    useStore.getState().importContacts([contact({ email: "test01@example.com", phone: "0900-000-001" })]);
+  });
+
+  it("AC-004: Google CSV 的 Phone 2 與既有電話相同 → 視為重複", () => {
+    const result = importFile("First Name,Phone 1 - Value,Phone 2 - Value\r\n測試 王小明,0900-000-002,0900-000-001\r\n");
+    expect(result).toMatchObject({ imported: 0, duplicates: 1 });
+  });
+
+  it("AC-004: 同一格以 ::: 分隔的第二個 Email 與既有 Email 相同 → 視為重複", () => {
+    const result = importFile("First Name,E-mail 1 - Value\r\n測試 王小明,test99@example.com ::: TEST01@example.com\r\n");
+    expect(result).toMatchObject({ imported: 0, duplicates: 1 });
+  });
+
+  it("AC-004: vCard 的第二個 TEL 與既有電話相同 → 視為重複", () => {
+    const vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:測試 王小明\r\nTEL;TYPE=WORK:02-0000-0077\r\nTEL;TYPE=CELL:0900 000 001\r\nEND:VCARD\r\n";
+    expect(importFile(vcf)).toMatchObject({ imported: 0, duplicates: 1 });
+  });
+
+  it("AC-004: 同一批資料中，後一筆的次要 Email 與前一筆相同 → 只新增一筆", () => {
+    const text = [
+      "First Name,Email 1 - Value,Email 2 - Value",
+      "測試 甲,test21@example.com,",
+      "測試 甲,test22@example.com,test21@example.com",
+    ].join("\r\n");
+    expect(importFile(text)).toMatchObject({ imported: 1, duplicates: 1 });
+  });
+
+  it("AC-004: 次要值不寫入聯絡人，聯絡人只保存第一個 Email／電話", () => {
+    importFile("First Name,Email 1 - Value,Email 2 - Value,Phone 1 - Value\r\n測試 乙,test31@example.com,test32@example.com,0900-000-031\r\n");
+    const added = useStore.getState().contacts.find((c) => c.payload.name === "測試 乙")!;
+    expect(added.payload.email).toBe("test31@example.com");
+    expect(JSON.stringify(added)).not.toContain("test32@example.com");
   });
 });

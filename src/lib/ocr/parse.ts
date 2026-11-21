@@ -23,8 +23,16 @@ import {
 export interface ParseCardOptions {
   /** engine 提供的逐行信心（0–1）；有提供時欄位信心不會高於所在行的信心 */
   lines?: OcrLine[];
+  /**
+   * engine 的整頁信心（0–1）。欄位找不到對應的逐行信心時（engine 沒給逐行資料，或內容對不上任何一行），
+   * 欄位信心不會高於整頁信心，避免辨識品質差的影像顯示過高的信心。
+   */
+  pageConfidence?: number | null;
   lowConfidenceThreshold?: number;
 }
+
+/** 「完整 Email＋下一行 1–3 個小寫字母」只有在接起來是常見網域尾碼時才視為斷行（例：example.co ＋ m） */
+const SPLIT_TLD = new Set(["com", "net", "org", "edu", "gov", "info", "biz"]);
 
 const CJK = "\\u3400-\\u9fff\\uf900-\\ufaff";
 const HAS_CJK = new RegExp(`[${CJK}]`);
@@ -170,7 +178,9 @@ export function prepareLines(text: string): string[] {
       const tail = cur.slice(cur.lastIndexOf("@"));
       const complete = /@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(tail);
       const fragment = /^[A-Za-z0-9-]*\.?[A-Za-z0-9.-]*$/.test(next) && !/^www\./i.test(next) && next.length > 0;
-      if (fragment && (!complete || /^[a-z]{1,3}$/.test(next))) take("");
+      const lastLabel = tail.slice(tail.lastIndexOf(".") + 1);
+      const splitTld = /^[a-z]{1,3}$/.test(next) && SPLIT_TLD.has(`${lastLabel}${next}`.toLowerCase());
+      if (fragment && (!complete || splitTld)) take("");
     } else if (next !== undefined && !cur.includes("@") && /^[A-Za-z0-9._%+-]*@[A-Za-z0-9-]+\./.test(next)) {
       const body = stripEmailLabel(cur);
       if (/^[a-z0-9._%+-]+$/.test(body) && /[a-z]/.test(body) && !URL.test(body) && (next.startsWith("@") || /[._-]$/.test(body))) {
@@ -640,7 +650,7 @@ export function parseCardHeuristic(text: string, options: ParseCardOptions = {})
     if (!f) continue;
     const value = f.value.trim();
     if (!value) continue;
-    const engine = engineConfidence(value, options.lines);
+    const engine = engineConfidence(value, options.lines) ?? options.pageConfidence ?? null;
     const confidence = Math.round((engine === null ? f.confidence : Math.min(f.confidence, engine)) * 100) / 100;
     result.fields[key] = value;
     result.confidence[key] = confidence;

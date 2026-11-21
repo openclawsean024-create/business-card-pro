@@ -27,7 +27,7 @@
 | `npm run eval:ocr:images` | M1：OCR 影像層（Tesseract 端到端，本機；首次需網路下載語言檔） | M1：exit 0，33 張，平均 97.0% |
 | `npm run gen:ocr-fixtures` | M1：重產合成假名片測試集（加 `-- --images` 重產影像） | — |
 
-M1 後 `npm test` 為 14 個測試檔、123 條測試（65 + 58）。M1 的 quality gate 整段輸出摘要見本檔最後「M1 驗證結果」。
+M1 後 `npm test` 為 14 個測試檔、157 條測試（既有 65 + M1 新增 92，其中 34 條為 2026-11-22 Codex 交叉審查後補上）。M1 的 quality gate 整段輸出摘要見本檔最後「M1 驗證結果」。
 
 一次跑完：
 
@@ -72,7 +72,7 @@ bash scripts/quality-gate.sh
 ## 技術債／已知限制
 
 - OCR 依賴 jsDelivr CDN 下載 Tesseract worker 與語言檔；離線或 CDN 不通時退回手動輸入。
-- Google CSV 欄位名稱尚未以官方文件逐欄查證（`STATUS.md`）。
+- Google CSV 匯出欄位已依官方匯入範本，但尚未用測試帳號實際匯入驗證（`STATUS.md`）。
 - `src/lib/types.ts` 註解提到 Web Crypto 加密，但程式中沒有任何加密實作。
 - `CardImage`／`attachCardImage`、`Consent`／`grantConsent` 只有資料層，沒有 UI。
 - localStorage 容量約 5–10MB；若保存名片影像或聯絡人超過數百筆，需改用 IndexedDB。
@@ -93,3 +93,13 @@ bash scripts/quality-gate.sh
 | `npm run test:coverage` | 0 | — |
 | `git diff origin/main -- src/test \| grep '^-.*expect('` | 1 | 無輸出（沒有刪除任何既有斷言） |
 | `git diff --check origin/main` | 0 | Google CSV／vCard 測試檔的 CRLF 以 `.gitattributes` 標示 `-whitespace` |
+
+## Codex 交叉審查後驗證（2026-11-22，`feat/m1`，Node v26.13.1）
+
+| 指令 | Exit | 輸出摘要 |
+|---|---:|---|
+| `bash scripts/quality-gate.sh` | 0 | typecheck 0 errors；`npm test` 14 files／157 tests passed；`next build` 靜態匯出 3/3 頁；lint 0 errors、1 warning（既有） |
+| `npm run eval:ocr` | 0 | 測試集規則通過；70 筆平均 100% |
+| `npm run eval:ocr:images` | 0 | 測試集規則通過；33 張：姓名 90.9%、平均 97.0% |
+| `git diff origin/main -- src/test \| grep -c '^-.*expect('` | — | 0（沒有刪除 main 上任何既有斷言） |
+| `git diff --check` | 0 | — |

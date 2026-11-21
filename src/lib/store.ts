@@ -16,7 +16,7 @@ import {
   type Consent,
   type CardImage,
 } from "./types";
-import { planImport, type ImportResult } from "./contact-import";
+import { planImport, type ImportOptions, type ImportResult } from "./contact-import";
 import {
   cascadeDeleteContact,
   followupFromExchange,
@@ -38,7 +38,7 @@ interface Actions {
   addInteraction: (contactId: ID, kind: Exclude<Interaction["kind"], "followup-done">, summary: string, nextCommitment: string | null) => Interaction;
   grantConsent: (contactId: ID, scope: Consent["scope"]) => Consent;
   /** 匯入聯絡人（CSV／vCard／同步 pull 共用）：去重並遵守 plan.maxContacts，回報各類筆數 */
-  importContacts: (contacts: Contact[]) => ImportResult;
+  importContacts: (contacts: Contact[], options?: ImportOptions) => ImportResult;
   reset: () => void;
 }
 
@@ -256,10 +256,10 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => ({ ...s, consents: [c, ...s.consents] }));
     return c;
   },
-  importContacts: (contacts) => {
+  importContacts: (contacts, options) => {
     // GOAL.md M1 AC-006：匯入不得繞過免費層上限；AC-004(c)：以 Email／電話去重
     const state = get();
-    const plan = planImport(state.contacts, contacts, state.plan.maxContacts);
+    const plan = planImport(state.contacts, contacts, state.plan.maxContacts, options);
     if (plan.toAdd.length > 0) {
       set((s) => ({ ...s, contacts: [...plan.toAdd, ...s.contacts] }));
     }

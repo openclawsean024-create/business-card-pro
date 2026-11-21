@@ -54,6 +54,8 @@ export interface TesseractEngineOptions {
   loader?: () => Promise<TesseractModule>;
   /** 額外的 worker 選項（例如 Node 評估時的 cachePath）；未指定時使用 Tesseract.js 預設（CDN） */
   workerOptions?: Record<string, unknown>;
+  /** 初始化逾時（毫秒）；預設 DEFAULT_INIT_TIMEOUT_MS */
+  initTimeoutMs?: number;
 }
 
 function abortError(): Error {
@@ -88,37 +90,69 @@ export function toEngineResult(page: TesseractPage): OcrEngineResult {
   };
 }
 
+/** worker 初始化（載入程式與語言檔）的上限；逾時視為失敗，讓使用者改用手動輸入 */
+export const DEFAULT_INIT_TIMEOUT_MS = 120_000;
+
+function toError(e: unknown): Error {
+  return e instanceof Error ? e : new Error(String(e));
+}
+
 export function createTesseractEngine(options: TesseractEngineOptions = {}): OcrEngine {
   const langs = options.langs ?? TESSERACT_LANGS;
+  const initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
   return {
     async recognize(image: Blob | Uint8Array, opts: OcrRecognizeOptions = {}): Promise<OcrEngineResult> {
-      if (opts.signal?.aborted) throw abortError();
-      const tesseract = await (options.loader ?? defaultLoader)();
-      const worker = await tesseract.createWorker(langs, 1, {
-        ...options.workerOptions,
-        logger: (m: { status?: string; progress?: number }) => {
-          if (m.status === "recognizing text" && typeof m.progress === "number") {
-            opts.onProgress?.(clamp01(m.progress));
-          }
-        },
-      });
-      await worker.setParameters(TESSERACT_PARAMS);
+      const signal = opts.signal;
+      if (signal?.aborted) throw abortError();
+
+      // 從一開始就監聽取消與失敗：Tesseract 初始化失敗時可能只呼叫 errorHandler、createWorker 不會結束
       let onAbort: (() => void) | null = null;
       const aborted = new Promise<never>((_, reject) => {
         onAbort = () => reject(abortError());
-        opts.signal?.addEventListener("abort", onAbort, { once: true });
+        signal?.addEventListener("abort", onAbort, { once: true });
       });
+      let fail: (e: Error) => void = () => undefined;
+      const failed = new Promise<never>((_, reject) => {
+        fail = reject;
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const initTimeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("OCR 初始化逾時")), initTimeoutMs);
+      });
+      for (const p of [aborted, failed, initTimeout]) p.catch(() => undefined);
+
+      const workerPromise = (async () => {
+        const tesseract = await (options.loader ?? defaultLoader)();
+        return tesseract.createWorker(langs, 1, {
+          ...options.workerOptions,
+          errorHandler: (e: unknown) => fail(toError(e)),
+          logger: (m: { status?: string; progress?: number }) => {
+            if (m.status === "recognizing text" && typeof m.progress === "number") {
+              opts.onProgress?.(clamp01(m.progress));
+            }
+          },
+        });
+      })();
+      workerPromise.catch(() => undefined);
+
+      let worker: TesseractWorker | null = null;
       try {
-        if (opts.signal?.aborted) throw abortError();
+        worker = await Promise.race([workerPromise, aborted, failed, initTimeout]);
+        clearTimeout(timer);
+        await Promise.race([worker.setParameters(TESSERACT_PARAMS), aborted, failed]);
         const { data } = await Promise.race([
           worker.recognize(image, {}, { text: true, blocks: true }),
           aborted,
+          failed,
         ]);
         return toEngineResult(data);
       } finally {
-        if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
-        // 取消時 terminate 會中止進行中的辨識；影像資料隨 worker 一併釋放
-        void worker.terminate().catch(() => undefined);
+        clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+        // 所有路徑都釋放 worker（含取消、失敗、逾時）；初始化尚未完成時，等它完成後再釋放
+        const terminate = (w: TesseractWorker) => Promise.resolve(w.terminate()).catch(() => undefined);
+        if (worker) void terminate(worker);
+        else void workerPromise.then(terminate, () => undefined);
       }
     },
   };

@@ -22,7 +22,7 @@ export interface RemoteContact {
 export interface SyncConflict {
   localId: ID;
   remoteId: string;
-  /** 用來認定是同一人的鍵：`email:<小寫>` 或 `tel:<數字>` */
+  /** 用來認定是同一人的鍵：`link:<remoteId>`（已同步過）、`email:<小寫>` 或 `tel:<數字>` */
   matchedBy: string;
   winner: "local" | "remote";
   localUpdatedAt: ISODate;
@@ -56,4 +56,10 @@ export interface ContactSyncProvider {
   listConflicts(local: Contact[]): Promise<SyncConflict[]>;
   /** 記錄一次同步完成的時間，作為下次判斷「是否改過」的基準 */
   markSynced(at: ISODate): void;
+  /**
+   * 已同步過的對應：provider 端 remoteId → 本機聯絡人 id。配對時優先使用，
+   * 沒有 Email／電話的聯絡人才不會每次同步都被當成新的人。真實 provider 必須持久化這份對應。
+   */
+  localIdFor(remoteId: string): ID | null;
+  link(remoteId: string, localId: ID): void;
 }

@@ -5,71 +5,67 @@
 //   - parseVCards    ：讀取 vCard 3.0（Google 聯絡人與本 app 都能匯出）
 //   - parseContactsFile：依內容自動判斷三種格式（含本 app 自己的 CSV）
 //
-// 欄位對照表見 PRD/SPEC.md §5.2。Google 的說明文件（2026-11-16 查閱）只說明可匯出
-// 「Google CSV」與「vCard」，沒有公布欄位清單；這裡的標頭是依已知的 Google CSV 匯出格式撰寫，
-// 尚未以官方文件逐欄查證，也尚未用測試帳號＋假資料實際匯入驗證（狀態記錄在 STATUS.md）。
-// 為了降低標頭差異的風險，匯入時同時接受新版與舊版標頭。
+// 欄位對照表見 PRD/SPEC.md §5.2。匯出欄位依 Google 聯絡人官方說明
+// 「Import your contacts into Google Contacts」（support.google.com/contacts/answer/15147365，
+// 2026-11-22 查閱）的匯入範本欄位；尚未用測試帳號＋假資料實際匯入驗證（狀態記錄在 STATUS.md）。
+// 匯入時同時接受官方範本、Google 匯出檔常見的變體（E-mail、Address Formatted）與舊版標頭。
 //
 // 去重與免費層上限不在這裡處理，統一由 store.importContacts（contact-import.ts）負責。
 
 import type { Contact, ContactPayload } from "./types";
 import { newId } from "./domain";
+import type { ImportMatchValues } from "./contact-import";
 
 /** Google CSV 多值欄位（標籤、多個 Email）的分隔符號 */
 const MULTI = " ::: ";
 
-/** 新版 Google CSV 標頭（Google 聯絡人「匯出 → Google CSV」的欄位順序） */
+/** Google 聯絡人匯入範本的欄位（官方說明列出的欄名；本 app 用到的子集，依官方順序） */
 export const GOOGLE_CSV_HEADERS = [
   "First Name",
   "Middle Name",
   "Last Name",
-  "Phonetic First Name",
-  "Phonetic Middle Name",
-  "Phonetic Last Name",
   "Name Prefix",
   "Name Suffix",
   "Nickname",
-  "File As",
+  "File as",
+  "Email 1 - Label",
+  "Email 1 - Value",
+  "Phone 1 - Label",
+  "Phone 1 - Value",
+  "Address 1 - Label",
+  "Address 1 - Country",
+  "Address 1 - Street",
+  "Address 1 - Extended Address",
+  "Address 1 - City",
+  "Address 1 - Region",
+  "Address 1 - Postal Code",
+  "Address 1 - PO Box",
   "Organization Name",
   "Organization Title",
   "Organization Department",
   "Birthday",
-  "Notes",
-  "Photo",
-  "Labels",
-  "E-mail 1 - Label",
-  "E-mail 1 - Value",
-  "Phone 1 - Label",
-  "Phone 1 - Value",
-  "Address 1 - Label",
-  "Address 1 - Formatted",
-  "Address 1 - Street",
-  "Address 1 - City",
-  "Address 1 - PO Box",
-  "Address 1 - Region",
-  "Address 1 - Postal Code",
-  "Address 1 - Country",
-  "Address 1 - Extended Address",
   "Website 1 - Label",
   "Website 1 - Value",
+  "Notes",
+  "Labels",
 ] as const;
 
 type GoogleHeader = (typeof GOOGLE_CSV_HEADERS)[number];
 
-/** 本 app 欄位 → Google CSV 欄位（匯出用；匯入時另外接受舊版標頭，見 LEGACY_ALIASES） */
+/** 本 app 欄位 → Google CSV 欄位（匯出用；地址是單一字串，整段放在 Street） */
 export const GOOGLE_CSV_FIELD_MAP: Record<Exclude<keyof ContactPayload, "ocrConfidence" | "ocrLowConfidenceFields">, GoogleHeader> = {
   name: "First Name",
   company: "Organization Name",
   title: "Organization Title",
   phone: "Phone 1 - Value",
-  email: "E-mail 1 - Value",
-  address: "Address 1 - Formatted",
+  email: "Email 1 - Value",
+  address: "Address 1 - Street",
   website: "Website 1 - Value",
   notes: "Notes",
   tags: "Labels",
 };
 
-/** 舊版 Google CSV（2024 年以前的匯出檔）使用的標頭 */
+/** 匯入時同一欄位可接受的其他標頭：Google 匯出檔的寫法與舊版（2024 年以前）標頭 */
 const LEGACY_ALIASES: Record<string, string[]> = {
   "Organization Name": ["Organization 1 - Name"],
   "Organization Title": ["Organization 1 - Title"],
@@ -77,9 +73,24 @@ const LEGACY_ALIASES: Record<string, string[]> = {
   "First Name": ["Given Name"],
   "Middle Name": ["Additional Name"],
   "Last Name": ["Family Name"],
-  "E-mail 1 - Label": ["E-mail 1 - Type"],
-  "Phone 1 - Label": ["Phone 1 - Type"],
+  "File as": ["File As"],
 };
+
+/** 編號欄位（Email 1 - Value、E-mail 2 - Value、Phone 3 - Value…）：類別 → 標頭的正規式 */
+const NUMBERED = {
+  email: /^(?:E-?mail) (\d+) - Value$/i,
+  phone: /^Phone (\d+) - Value$/i,
+  website: /^Website (\d+) - Value$/i,
+} as const;
+
+/** 結構化地址欄位，依台灣常見閱讀順序組合 */
+const ADDRESS_PARTS = ["Postal Code", "Country", "Region", "City", "Street", "Extended Address", "PO Box"] as const;
+
+/** 只有 Google CSV 才會出現的標頭（用來與本 app 的小寫標頭 CSV 區分） */
+const GOOGLE_MARKERS = /^(?:First Name|Last Name|Given Name|Family Name|File as|Organization Name|Organization 1 - Name|Labels|Group Membership|(?:E-?mail|Phone|Address|Website) \d+ - .+)$/i;
+
+/** 匯入檔中每筆聯絡人「所有」的 Email 與電話（含第二個以後的值），只用來去重，不寫入聯絡人 */
+type MatchValues = ImportMatchValues;
 
 const HAS_CJK = /[㐀-鿿豈-﫿]/;
 
@@ -143,12 +154,12 @@ export function exportGoogleCSV(contacts: Contact[]): string {
         Notes: p.notes ?? "",
         // 「* myContacts」是 Google 的系統標籤，匯入後才會出現在「聯絡人」清單
         Labels: [...p.tags, "* myContacts"].join(MULTI),
-        "E-mail 1 - Label": p.email ? "Work" : "",
-        "E-mail 1 - Value": p.email ?? "",
+        "Email 1 - Label": p.email ? "Work" : "",
+        "Email 1 - Value": p.email ?? "",
         "Phone 1 - Label": p.phone ? (/^(?:\+?886)?0?9/.test(p.phone.replace(/\D/g, "")) ? "Mobile" : "Work") : "",
         "Phone 1 - Value": p.phone ?? "",
         "Address 1 - Label": p.address ? "Work" : "",
-        "Address 1 - Formatted": p.address ?? "",
+        "Address 1 - Street": p.address ?? "",
         "Website 1 - Label": p.website ? "Work" : "",
         "Website 1 - Value": p.website ?? "",
       };
@@ -164,8 +175,11 @@ function blankToNull(value: string | undefined): string | null {
   return v === "" ? null : v;
 }
 
-function firstValue(value: string | undefined): string | null {
-  return blankToNull((value ?? "").split(":::")[0]);
+function splitMulti(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(":::")
+    .map((v) => v.trim())
+    .filter((v) => v !== "");
 }
 
 function newContact(payload: ContactPayload, prefix: string): Contact {
@@ -183,57 +197,70 @@ function joinName(first: string, middle: string, last: string): string | null {
 
 export function isGoogleCSV(input: string): boolean {
   const header = parseCsvRows(input.split(/\r?\n/, 1)[0] ?? "")[0] ?? [];
-  const set = new Set(header.map((h) => h.trim()));
-  const hasName = set.has("First Name") || set.has("Given Name") || set.has("Name");
-  return hasName && (set.has("E-mail 1 - Value") || set.has("Phone 1 - Value"));
+  return header.some((h) => GOOGLE_MARKERS.test(h.trim()));
 }
 
-/** 讀取 Google 聯絡人匯出的 Google CSV；沒有姓名也沒有公司的列會略過並計入 skipped */
-export function parseGoogleCSV(input: string): { contacts: Contact[]; skipped: number } {
+/** 讀取 Google CSV（官方匯入範本或 Google 匯出檔）；沒有姓名也沒有公司的列會略過並計入 skipped */
+export function parseGoogleCSV(input: string): { contacts: Contact[]; skipped: number; matchValues: Map<string, MatchValues> } {
   const rows = parseCsvRows(input);
   const header = (rows[0] ?? []).map((h) => h.trim());
-  const index = new Map(header.map((h, i) => [h, i]));
+  const index = new Map(header.map((h, i) => [h.toLowerCase(), i]));
+  const numbered = (pattern: RegExp): number[] =>
+    header
+      .map((h, i) => ({ m: pattern.exec(h), i }))
+      .filter((x): x is { m: RegExpExecArray; i: number } => x.m !== null)
+      .sort((a, b) => Number(a.m[1]) - Number(b.m[1]) || a.i - b.i)
+      .map((x) => x.i);
+  const columns = { email: numbered(NUMBERED.email), phone: numbered(NUMBERED.phone), website: numbered(NUMBERED.website) };
+  const addressFormatted = numbered(/^Address (\d+) - Formatted$/i);
+  const addressParts = ADDRESS_PARTS.map((part) => index.get(`address 1 - ${part.toLowerCase()}`));
+
   const contacts: Contact[] = [];
+  const matchValues = new Map<string, MatchValues>();
   let skipped = 0;
   for (const row of rows.slice(1)) {
+    const cell = (i: number | undefined): string => (i === undefined ? "" : (row[i] ?? "").trim());
     const get = (name: string): string => {
       for (const key of [name, ...(LEGACY_ALIASES[name] ?? [])]) {
-        const i = index.get(key);
-        if (i !== undefined && (row[i] ?? "").trim() !== "") return row[i] ?? "";
+        const v = cell(index.get(key.toLowerCase()));
+        if (v !== "") return v;
       }
       return "";
     };
+    const all = (cols: number[]): string[] => cols.flatMap((i) => splitMulti(cell(i)));
+
     // 舊版有完整的 "Name" 欄；新版只有 First／Middle／Last
-    const name = blankToNull(get("Name")) ?? joinName(get("First Name"), get("Middle Name"), get("Last Name")) ?? blankToNull(get("File As"));
+    const name = blankToNull(get("Name")) ?? joinName(get("First Name"), get("Middle Name"), get("Last Name")) ?? blankToNull(get("File as"));
     const company = blankToNull(get("Organization Name"));
     if (!name && !company) {
       skipped += 1;
       continue;
     }
-    const tags = get("Labels")
-      .split(":::")
-      .map((t) => t.trim())
-      .filter((t) => t !== "" && !t.startsWith("*"));
-    contacts.push(
-      newContact(
-        {
-          name,
-          company,
-          title: blankToNull(get("Organization Title")),
-          phone: firstValue(get("Phone 1 - Value")),
-          email: firstValue(get("E-mail 1 - Value")),
-          address: blankToNull(get("Address 1 - Formatted")),
-          website: firstValue(get("Website 1 - Value")),
-          notes: blankToNull(get("Notes")),
-          tags,
-          ocrConfidence: null,
-          ocrLowConfidenceFields: [],
-        },
-        "gcsv",
-      ),
+    const emails = all(columns.email);
+    const phones = all(columns.phone);
+    const formatted = all(addressFormatted)[0];
+    const composed = addressParts.map((i) => cell(i)).filter(Boolean).join(" ");
+    const tags = splitMulti(get("Labels")).filter((t) => !t.startsWith("*"));
+    const contact = newContact(
+      {
+        name,
+        company,
+        title: blankToNull(get("Organization Title")),
+        phone: phones[0] ?? null,
+        email: emails[0] ?? null,
+        address: blankToNull(formatted ?? composed),
+        website: all(columns.website)[0] ?? null,
+        notes: blankToNull(get("Notes")),
+        tags,
+        ocrConfidence: null,
+        ocrLowConfidenceFields: [],
+      },
+      "gcsv",
     );
+    contacts.push(contact);
+    matchValues.set(contact.id, { emails, phones });
   }
-  return { contacts, skipped };
+  return { contacts, skipped, matchValues };
 }
 
 // ── vCard 3.0 ────────────────────────────────────────────────────────────
@@ -269,10 +296,11 @@ interface VProp {
 }
 
 /** 讀取 vCard 3.0（可含多張）；沒有姓名也沒有公司的卡片略過並計入 skipped */
-export function parseVCards(input: string): { contacts: Contact[]; skipped: number } {
+export function parseVCards(input: string): { contacts: Contact[]; skipped: number; matchValues: Map<string, MatchValues> } {
   // 行折疊：CRLF 後接空白或 tab 表示接續上一行
   const lines = input.replace(/^﻿/, "").replace(/\r\n?/g, "\n").replace(/\n[ \t]/g, "").split("\n");
   const contacts: Contact[] = [];
+  const matchValues = new Map<string, MatchValues>();
   let skipped = 0;
   let props: VProp[] | null = null;
   for (const raw of lines) {
@@ -284,8 +312,13 @@ export function parseVCards(input: string): { contacts: Contact[]; skipped: numb
     if (/^END:VCARD$/i.test(line)) {
       if (props) {
         const payload = vcardToPayload(props);
-        if (payload) contacts.push(newContact(payload, "vcf"));
-        else skipped += 1;
+        if (payload) {
+          const contact = newContact(payload, "vcf");
+          contacts.push(contact);
+          const values = (name: string) =>
+            props!.filter((p) => p.name === name).map((p) => vUnescape(p.value).trim()).filter(Boolean);
+          matchValues.set(contact.id, { emails: values("EMAIL"), phones: values("TEL") });
+        } else skipped += 1;
       }
       props = null;
       continue;
@@ -299,7 +332,7 @@ export function parseVCards(input: string): { contacts: Contact[]; skipped: numb
     const name = rawName.replace(/^[^.]+\./, "").toUpperCase();
     props.push({ name, params: params.join(";").toUpperCase(), value: line.slice(colon + 1) });
   }
-  return { contacts, skipped };
+  return { contacts, skipped, matchValues };
 }
 
 function vcardToPayload(props: VProp[]): ContactPayload | null {
@@ -349,6 +382,8 @@ export interface ParsedContactsFile {
   contacts: Contact[];
   /** 檔案中無法成為聯絡人的筆數（沒有姓名也沒有公司） */
   skipped: number;
+  /** 每筆聯絡人在檔案中的所有 Email／電話（去重用；本 app CSV 只有單一值） */
+  matchValues: Map<string, MatchValues>;
 }
 
 /**
@@ -396,7 +431,9 @@ export function parseAppCSV(input: string): { contacts: Contact[]; skipped: numb
 
 /** 設定頁的「匯入」用：vCard、Google CSV、本 app 的 CSV 都走這裡 */
 export function parseContactsFile(text: string): ParsedContactsFile {
-  if (/BEGIN:VCARD/i.test(text)) return { format: "vcard", ...parseVCards(text) };
+  // 只看第一個非空白行：CSV 的備註欄位裡出現 BEGIN:VCARD 不會讓整份檔案被當成 vCard
+  const firstLine = text.replace(/^\uFEFF/, "").trimStart().split(/\r?\n/, 1)[0] ?? "";
+  if (/^BEGIN:VCARD\s*$/i.test(firstLine)) return { format: "vcard", ...parseVCards(text) };
   if (isGoogleCSV(text)) return { format: "google-csv", ...parseGoogleCSV(text) };
-  return { format: "app-csv", ...parseAppCSV(text) };
+  return { format: "app-csv", ...parseAppCSV(text), matchValues: new Map() };
 }

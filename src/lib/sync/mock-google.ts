@@ -3,7 +3,7 @@
 // 這不是 Google 的 client：沒有 OAuth、沒有 fetch、沒有任何憑證。
 // 資料形狀仿照 Google People API 的 Person（names、organizations、phoneNumbers…），
 // 目的是在 M1 先把欄位對應與衝突規則固定下來；M3 接真實 API 時換掉這個 provider 即可。
-import type { Contact, ISODate } from "../types";
+import type { Contact, ID, ISODate } from "../types";
 import { detectConflicts, diffFields, fieldsOf, matchKeys, pairContacts } from "./sync";
 import type { ContactSyncProvider, PushResult, RemoteContact, SyncConflict, SyncFields } from "./types";
 
@@ -66,6 +66,8 @@ export class MockGoogleContactsProvider implements ContactSyncProvider {
   readonly isMock = true;
 
   private people = new Map<string, GooglePerson>();
+  /** remoteId → 本機 id（mock 存在記憶體；真實 provider 需持久化） */
+  private links = new Map<string, ID>();
   private syncedAt: ISODate | null;
   private seq = 0;
 
@@ -85,8 +87,9 @@ export class MockGoogleContactsProvider implements ContactSyncProvider {
   async push(contacts: Contact[]): Promise<PushResult> {
     const result: PushResult = { created: 0, updated: 0, unchanged: 0 };
     const remote = await this.pull();
-    const { pairs, localOnly } = pairContacts(contacts, remote);
+    const { pairs, localOnly } = pairContacts(contacts, remote, (id) => this.localIdFor(id));
     for (const { local, remote: r } of pairs) {
+      this.link(r.remoteId, local.id);
       const mine = fieldsOf(local.payload);
       const newer = new Date(local.updatedAt).getTime() >= new Date(r.updatedAt).getTime();
       if (diffFields(mine, r.fields).length === 0 || !newer) {
@@ -98,20 +101,25 @@ export class MockGoogleContactsProvider implements ContactSyncProvider {
     }
     for (const local of localOnly) {
       const mine = fieldsOf(local.payload);
-      // 沒有 Email 也沒有電話的聯絡人下次無法配對，不推送以免每次同步都重複新增
-      if (matchKeys(mine).length === 0) {
-        result.unchanged += 1;
-        continue;
-      }
+      // 新增後立刻記錄對應，下次同步以對應配對；沒有 Email／電話的聯絡人也不會重複新增
       const resourceName = `people/mock-${String(this.people.size + 1).padStart(4, "0")}-${this.seq}`;
       this.people.set(resourceName, fieldsToPerson(mine, resourceName, local.updatedAt, this.nextEtag()));
+      this.link(resourceName, local.id);
       result.created += 1;
     }
     return result;
   }
 
   async listConflicts(local: Contact[]): Promise<SyncConflict[]> {
-    return detectConflicts(local, await this.pull(), this.syncedAt);
+    return detectConflicts(local, await this.pull(), this.syncedAt, (id) => this.localIdFor(id));
+  }
+
+  localIdFor(remoteId: string): ID | null {
+    return this.links.get(remoteId) ?? null;
+  }
+
+  link(remoteId: string, localId: ID): void {
+    this.links.set(remoteId, localId);
   }
 
   markSynced(at: ISODate): void {

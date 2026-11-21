@@ -30,6 +30,11 @@ export function OcrCapture({ onResult, engine }: OcrCaptureProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
+  // 辨識需要時間；結果回來時要交給「當下」的表單（使用者可能在辨識途中手動輸入）
+  const onResultRef = useRef(onResult);
+  useEffect(() => {
+    onResultRef.current = onResult;
+  }, [onResult]);
   const busy = status.kind === "recognizing";
 
   // 表單關閉時中止進行中的辨識
@@ -54,7 +59,7 @@ export function OcrCapture({ onResult, engine }: OcrCaptureProps) {
       if (controller.signal.aborted) return;
       const found = Object.values(parsed.fields).filter(Boolean).length;
       setStatus({ kind: "done", found });
-      onResult(parsed);
+      onResultRef.current(parsed);
     } catch (err) {
       if (controller.signal.aborted) return;
       console.warn("[OcrCapture] recognize failed", err);

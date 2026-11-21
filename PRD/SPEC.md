@@ -119,24 +119,26 @@
 
 ### 5.2 Google 聯絡人 CSV 欄位對照（M1 AC-004）
 
-> 查證狀態（2026-11-16）：Google 聯絡人說明頁（`support.google.com/contacts/answer/7199294`）只說明可匯出「Google CSV」與 vCard，未公布欄位清單。下表依已知的 Google CSV 匯出格式撰寫，**尚未以官方文件逐欄查證、也尚未用測試帳號實際匯入驗證（待確認）**。實作：`src/lib/google-contacts.ts`。
+> 查證狀態（2026-11-22）：匯出欄位依 Google 聯絡人官方說明「Import your contacts into Google Contacts」（`support.google.com/contacts/answer/15147365`）列出的匯入範本欄位；**尚未用測試帳號＋假資料實際匯入驗證（待確認）**。實作：`src/lib/google-contacts.ts`。
 
-| 本 app 欄位 | Google CSV 匯出欄位 | 匯入也接受（舊版標頭） | 備註 |
+| 本 app 欄位 | 匯出欄位（官方範本） | 匯入也接受 | 備註 |
 |---|---|---|---|
-| `name` | `First Name` | `Name`；`Given Name`＋`Additional Name`＋`Family Name`；新版 `First/Middle/Last Name` 合併 | 中文姓名合併時不加空白 |
+| `name` | `First Name` | `Name`；`Given Name`＋`Additional Name`＋`Family Name`；`First/Middle/Last Name` 合併；`File as` | 中文姓名合併時不加空白 |
 | `company` | `Organization Name` | `Organization 1 - Name` | — |
 | `title` | `Organization Title` | `Organization 1 - Title` | — |
-| `phone` | `Phone 1 - Value`（`Phone 1 - Label`：手機為 `Mobile`，其他 `Work`） | — | 多值以 ` ::: ` 分隔，取第一個 |
-| `email` | `E-mail 1 - Value`（`E-mail 1 - Label`：`Work`） | — | 多值取第一個 |
-| `address` | `Address 1 - Formatted` | — | — |
-| `website` | `Website 1 - Value` | — | — |
+| `phone` | `Phone 1 - Value`（`Phone 1 - Label`：手機為 `Mobile`，其他 `Work`） | 任何 `Phone N - Value` | 存第一個值；所有值（含 ` ::: ` 分隔）都參與去重 |
+| `email` | `Email 1 - Value`（`Email 1 - Label`：`Work`） | 任何 `Email N - Value`／`E-mail N - Value` | 同上 |
+| `address` | `Address 1 - Street`（地址是單一字串，整段放在 Street） | `Address N - Formatted`；或組合 `Address 1 - Postal Code／Country／Region／City／Street／Extended Address／PO Box` | — |
+| `website` | `Website 1 - Value` | 任何 `Website N - Value` | — |
 | `notes` | `Notes` | — | — |
 | `tags` | `Labels`（以 ` ::: ` 分隔，並附 `* myContacts`） | `Group Membership` | 匯入時略過 `*` 開頭的系統標籤 |
 | `ocrConfidence`、`ocrLowConfidenceFields` | 不匯出 | — | OCR 中繼資料只留在本機 |
 
+格式判斷：第一個非空白行是 `BEGIN:VCARD` 才視為 vCard；標頭含 Google 專用欄名（如 `First Name`、`Organization Name`、`Labels`、`Email N - Value`）視為 Google CSV；其餘為本 app 的 CSV。
+
 vCard 3.0 匯入對照：`FN`（無則由 `N` 組合）、`ORG` 第一段、`TITLE`、`TEL`（`CELL` 優先）、`EMAIL`（`PREF` 優先）、`ADR`、`URL`、`NOTE`、`CATEGORIES`（略過 `myContacts`）；支援 `item1.` 群組前綴、行折疊與跳脫字元。
 
-去重（匯入與同步共用）：Email 轉小寫或電話只取數字相同即視為重複，不新增並回報筆數；已刪除的聯絡人不列入去重與上限。
+去重（匯入與同步共用）：任一個 Email 轉小寫或電話只取數字相同即視為重複（vCard 的每個 `TEL`／`EMAIL` 都參與），不新增並回報筆數；已刪除的聯絡人不列入去重與上限。同步另以 provider 的 `remoteId` 對應本機聯絡人，沒有 Email／電話的聯絡人不會重複新增。
 
 ---
 

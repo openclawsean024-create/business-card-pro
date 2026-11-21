@@ -13,6 +13,7 @@ import {
   type OcrEvalCase,
   type OcrTruth,
 } from "../../src/lib/ocr/evaluate";
+import { textCaseProblems } from "../../src/test/ocr-fixture-rules";
 
 interface TextCase {
   id: string;
@@ -25,6 +26,10 @@ it("AC-003: OCR 文字層準確度達 GOAL.md 門檻", () => {
   // OCR_TEXT_CASES 可指向另一組由產生器（--seed/--out）產生的檔案，用來檢查 parser 是否過度貼合
   const file = process.env.OCR_TEXT_CASES ?? join(process.cwd(), "src/test/fixtures/ocr/text-cases.json");
   const { cases } = JSON.parse(readFileSync(file, "utf8")) as { cases: TextCase[] };
+  // 與 npm test 相同的測試集規則（筆數、五類各 ≥10、只含假資料）；不合規直接失敗，不計分
+  const problems = textCaseProblems(cases);
+  if (problems.length > 0) console.log(`測試集不合規：\n  ${problems.join("\n  ")}`);
+  expect(problems).toEqual([]);
   const evalCases: OcrEvalCase[] = cases.map((c) => ({
     id: c.id,
     category: c.category,

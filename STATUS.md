@@ -16,7 +16,7 @@
 | AC-001 | 合併 OCR 與拍照輸入，不帶伺服器依賴 | ✅ | `npm run build` → 0（產出 `out/index.html`）；GOAL 的 `node -e …` 依賴檢查 → 0；`test ! -d src/app/api` → 0；`grep -rn '"use server"' src` → 無輸出 | `src/test/merge-guard.test.ts`、`src/test/ocr-flow.test.tsx`（adapter 注入） |
 | AC-002 | OCR 只產生預覽，確認後才建立 | ✅ | `npm test` → 0 | `src/test/ocr-flow.test.tsx` (a)(b)(c)(d) |
 | AC-003 | OCR 準確度：合成測試集與門檻 | ✅（GOAL 初版門檻，2026-11-16 Sean 確認沿用） | `npm run eval:ocr` → 0；`npm run eval:ocr:images` → 0；`npm test` → 0 | `src/test/ocr-accuracy.test.ts`、`scripts/eval/*.eval.ts` |
-| AC-004 | Google 聯絡人檔案互通 | ✅（Google CSV 欄位名稱未經官方文件逐欄查證，見下方） | `npm test` → 0 | `src/test/google-contacts-file.test.ts` |
+| AC-004 | Google 聯絡人檔案互通 | ✅（匯出欄位已對照官方匯入範本；尚未實際匯入 Google 驗證，見下方） | `npm test` → 0 | `src/test/google-contacts-file.test.ts` |
 | AC-005 | mock 同步 adapter，零網路 | ✅ | `npm test` → 0 | `src/test/contact-sync.test.ts`（`fetch` 呼叫次數斷言為 0） |
 | AC-006 | 免費層上限不可被匯入繞過 | ✅ | `npm test` → 0 | `src/test/store.test.ts`「已有 19 筆時匯入 5 筆 → 20 筆、回報 4 筆未匯入」；`contact-sync.test.ts` 同步 pull 版 |
 | AC-007 | OCR 前的個資告知 | ✅ | `npm test` → 0 | `src/test/ocr-flow.test.tsx`、`src/test/a11y-axe.test.tsx`（OCR 入口 axe 0 critical/serious） |
@@ -26,9 +26,9 @@
 
 | 指令 | Exit | 結果 |
 |---|---:|---|
-| `bash scripts/quality-gate.sh` | 0 | 依序 `npm ci`（512 packages）→ typecheck → test（123 passed）→ build → lint（0 errors）；詳見 SOP.md「M1 驗證結果」 |
+| `bash scripts/quality-gate.sh` | 0 | 依序 `npm ci` → typecheck → test（**157 passed**，2026-11-22）→ build → lint（0 errors）；詳見 SOP.md |
 | `npm run typecheck` | 0 | 0 errors |
-| `npm test` | 0 | 14 files、**123 tests** passed（既有 65 + 新增 58） |
+| `npm test` | 0 | 14 files、**157 tests** passed（既有 65 + M1 新增 92；2026-11-16 為 123，Codex 審查後再補 34） |
 | `npm run build` | 0 | 靜態匯出，`out/index.html` 產出 |
 | `npm run lint` | 0 | 0 errors、1 warning（`eslint.config.mjs` 既有的 `import/no-anonymous-default-export`） |
 | `npm run test:coverage` | 0 | 可執行（已加 `@vitest/coverage-v8`） |
@@ -59,9 +59,8 @@
 
 ### AC-004 Google CSV 欄位查證狀態
 
-- Google 聯絡人說明頁（2026-11-16 查閱 `support.google.com/contacts/answer/7199294`）只說明可匯出「Google CSV」與 vCard，**未公布欄位清單**。
-- 匯出欄位依已知的 Google CSV 匯出格式撰寫；匯入同時接受舊版標頭（`Name`、`Organization 1 - Name`、`Group Membership` 等）。對照表見 `PRD/SPEC.md` §5.2。
-- **待確認**：尚未以官方欄位文件逐欄查證，也尚未用測試帳號＋假資料實際匯入 Google 聯絡人驗證。
+- 2026-11-22 查閱 Google 聯絡人官方說明「Import your contacts into Google Contacts」（`support.google.com/contacts/answer/15147365`），該頁列出匯入範本欄位（`Email N - Value`、`Address N - Street`、`Organization Name`、`Labels` 等）。匯出改用這些欄名；匯入同時接受 Google 匯出檔的寫法（`E-mail N - Value`、`Address N - Formatted`）與舊版標頭。對照表見 `PRD/SPEC.md` §5.2。
+- **待確認**：尚未用測試帳號＋假資料實際匯入 Google 聯絡人驗證。
 
 ### 實機檢查（2026-11-16）
 
@@ -90,6 +89,29 @@
 - 未從 manager 搬入 Prisma、server actions、Auth.js、Stripe、Telegram、`prisma/dev.db` 或任何資料檔。
 - 未 push 到 `main`、未合併任何 PR、未部署、未封存 business-card-manager。
 
+## Codex 交叉審查（2026-11-22）
+
+- 帳號：Zook 帳號「Waifdance」（Codex 預設帳號剩 0%，依規則跳過）；模型 `gpt-6.2-sol`；思考強度 medium；約 166,688 token。範圍 `8c27625..536cf92`（M1 程式，不含 PR #1 的文件 commit）。
+- 12 項發現：修正 11 項，每項都補了測試，並確認新測試在修正前的程式上會失敗（#12 以暫時改壞 `ci.yml` 確認）。
+
+| # | 嚴重度 | 發現 | 處理 |
+|---|---|---|---|
+| 1 | 高 | 同步等待 provider 時的本機編輯會被舊快照覆寫 | 已修：判定後若本機資料已變就重新判定（最多 5 次，仍變動則中止且不套用）；套用與判定使用同一份資料；同步時間取在 push 前 |
+| 2 | 高 | 官方範本欄名（`Email 1 - Value`、`Address 1 - Street`）的 CSV 匯入 0 筆；匯出欄名不在官方清單 | 已修：查證官方說明後匯出改用官方欄名；匯入接受官方、匯出檔與舊版三種寫法及結構化地址 |
+| 3 | 中 | 辨識途中手動輸入的欄位被 OCR 結果覆蓋 | 已修：結果套用到最新表單值；手動輸入或清空過的欄位不覆蓋 |
+| 4 | 中 | 沒有逐行信心時顯示過高信心（0.20 → 0.90） | 已修：找不到逐行信心時以整頁信心為上限 |
+| 5 | 中 | Tesseract 初始化失敗會卡住；部分失敗路徑沒釋放 worker | 已修：從初始化起處理取消、`errorHandler` 錯誤與逾時（120 秒）；所有路徑都釋放 worker（含初始化完成前就取消）。**未修**：Tesseract.js 在瀏覽器建立 worker 時產生的 blob URL 由套件內部管理，每次辨識約數百位元組；要消除需自行提供 worker 腳本，留待 M2 評估 |
+| 6 | 中 | CSV 備註含 `BEGIN:VCARD` 被整份當成 vCard | 已修：只看第一個非空白行 |
+| 7 | 中 | 第二個以後的 Email／電話沒有參與去重 | 已修：Google CSV 所有 `Email／Phone N`（含 ` ::: `）與 vCard 所有 `EMAIL`／`TEL` 都參與去重；聯絡人仍只存第一個值 |
+| 8 | 中 | 沒有 Email／電話的遠端聯絡人每次同步都新增一筆，可佔滿免費層 | 已修：provider 記錄 `remoteId` ↔ 本機 id 對應並優先配對；mock 存在記憶體，M3 真實 provider 需持久化 |
+| 9 | 中 | 完整 Email 下一行的短字（`ceo`）被接進網域 | 已修：只有接起來是常見網域尾碼（如 `co`＋`m`）才視為斷行 |
+| 10 | 低 | 獨立文字評估可用一筆資料通過；影像可多筆指向同一 PNG | 已修：`src/test/ocr-fixture-rules.ts` 由 `npm test` 與兩個評估指令共用 |
+| 11 | 低 | 假資料護欄放過 `example.com.invalid`、未檢查原始文字中的電話與影像 `printed` | 已修：完整網域比對、逐一檢查同一行內的號碼與 `printed` |
+| 12 | 低 | CI 護欄放過 `continue-on-error: true` | 已修：檢查 test job 每一行沒有 `continue-on-error`（非 false）與 `if:` |
+
+- 變更既有 M1 測試的期望值：`google-contacts-file.test.ts` 兩個測試的匯出欄名由 `E-mail 1 - Value`／`Address 1 - Formatted` 改為官方的 `Email 1 - Value`／`Address 1 - Street`（規格變更，不是放寬；兩者都是 M1 新增的測試，main 上的 65 個既有測試未動）。
+- 未另請 Claude 子代理平行審查。
+
 ## 風險與發現
 
 - **歷史資料庫檔**：`prisma/dev.db` 仍在 manager 與本 repo 舊分支 `origin/master` 的 git 歷史中（未讀取、未搬入）。需 Sean 確認。
@@ -104,5 +126,5 @@
 
 1. ~~覆審 M1 scope（`PRD/SPEC.md` §10 合併清單）~~ ✅ 2026-11-16 Sean 覆審通過。
 1. ~~確認 AC-003 門檻~~ ✅ 2026-11-16 Sean 決定沿用 GOAL 初版門檻。
-2. 以測試帳號實際匯入一次 Google CSV，確認欄位名稱。
+2. 以測試帳號實際匯入一次 Google CSV（匯出欄位已對照官方範本），確認 Google 端欄位落點。
 3. 為 PR 加上 `risk-approved` 標籤（`ci.yml` 屬 sensitive path）後審查；PR #1（文件）需先或一併處理。

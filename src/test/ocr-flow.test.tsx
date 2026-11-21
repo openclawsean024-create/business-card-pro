@@ -7,6 +7,8 @@ import { useStore } from "@/lib/store";
 import { emptyAppState } from "@/lib/types";
 import { ContactFormModal } from "@/components/ContactFormModal";
 import { createTesseractEngine, toEngineResult } from "@/lib/ocr/engine";
+import { recognizeCard } from "@/lib/ocr";
+import { parseCardHeuristic } from "@/lib/ocr/parse";
 import type { OcrEngine, OcrEngineResult } from "@/lib/ocr/types";
 
 const CARD_TEXT = [
@@ -332,5 +334,153 @@ describe("AC-001: OCR engine 以 adapter 注入，可在測試中替換", () => 
       confidence: 0.5,
       lines: [],
     });
+  });
+});
+
+// Codex 交叉審查（2026-11-22）後補的測試
+describe("AC-002: 辨識途中手動輸入的欄位不會被覆蓋（Codex 審查 #3）", () => {
+  it("AC-002: 辨識中才輸入姓名 → 結果回來後保留手動輸入，其他空白欄位照常預填", async () => {
+    const user = userEvent.setup();
+    let finish: (r: OcrEngineResult) => void = () => {};
+    const slow: OcrEngine = {
+      recognize: () => new Promise<OcrEngineResult>((resolve) => (finish = resolve)),
+    };
+    render(<ContactFormModal contact={null} onClose={() => {}} ocrEngine={slow} />);
+    await user.upload(screen.getByLabelText("上傳名片圖片"), fakeImage());
+    await screen.findByRole("button", { name: "取消辨識" });
+    await user.type(field("姓名"), "測試 手動輸入");
+
+    finish({ text: CARD_TEXT, confidence: 0.9, lines: [] });
+    await waitFor(() => expect(field("公司").value).toBe("範例科技股份有限公司"));
+    expect(field("姓名").value).toBe("測試 手動輸入");
+  });
+
+  it("AC-002: 辨識中清空的欄位不會被結果填回", async () => {
+    const user = userEvent.setup();
+    let finish: (r: OcrEngineResult) => void = () => {};
+    const slow: OcrEngine = {
+      recognize: () => new Promise<OcrEngineResult>((resolve) => (finish = resolve)),
+    };
+    render(<ContactFormModal contact={null} onClose={() => {}} ocrEngine={slow} />);
+    await user.type(field("職稱"), "暫時");
+    await user.upload(screen.getByLabelText("上傳名片圖片"), fakeImage());
+    await screen.findByRole("button", { name: "取消辨識" });
+    await user.clear(field("職稱"));
+
+    finish({ text: CARD_TEXT, confidence: 0.9, lines: [] });
+    await waitFor(() => expect(field("公司").value).toBe("範例科技股份有限公司"));
+    expect(field("職稱").value).toBe("");
+  });
+});
+
+describe("AC-002: 缺少逐行信心時以整頁信心為上限（Codex 審查 #4）", () => {
+  it("AC-002: 整頁信心 0.20、沒有逐行資料 → 每個欄位信心不超過 0.20，全部列為低信心", async () => {
+    const parsed = await recognizeCard(fakeImage(), mockEngine({ confidence: 0.2, lines: [] }).engine);
+    expect(parsed.overallConfidence).toBeLessThanOrEqual(0.2);
+    for (const key of ["name", "company", "phone", "email"] as const) {
+      expect(parsed.fields[key]).not.toBeNull();
+      expect(parsed.confidence[key]).toBeLessThanOrEqual(0.2);
+      expect(parsed.lowConfidenceFields).toContain(key);
+    }
+  });
+
+  it("AC-002: 低整頁信心的結果存檔後，ocrConfidence 也是低值", async () => {
+    const user = userEvent.setup();
+    render(<ContactFormModal contact={null} onClose={() => {}} ocrEngine={mockEngine({ confidence: 0.2, lines: [] }).engine} />);
+    await user.upload(screen.getByLabelText("上傳名片圖片"), fakeImage());
+    await waitFor(() => expect(field("姓名").value).toBe("測試 王小明"));
+    await user.click(screen.getByRole("button", { name: "確認並儲存" }));
+    const saved = useStore.getState().contacts[0]!.payload;
+    expect(saved.ocrConfidence).not.toBeNull();
+    expect(saved.ocrConfidence!).toBeLessThanOrEqual(0.2);
+  });
+
+  it("AC-002: 有對應的逐行信心時仍以逐行信心為準", () => {
+    const parsed = parseCardHeuristic("Email：test01@example.com", {
+      lines: [{ text: "Email：test01@example.com", confidence: 0.95 }],
+      pageConfidence: 0.2,
+    });
+    expect(parsed.confidence.email).toBeGreaterThan(0.2);
+  });
+});
+
+describe("AC-002: Tesseract 初始化失敗、取消與清理（Codex 審查 #5）", () => {
+  function fakeWorker(calls: string[], over: Partial<Record<"setParameters" | "recognize", () => Promise<unknown>>> = {}) {
+    return {
+      setParameters: over.setParameters ?? (async () => calls.push("setParameters")),
+      recognize: over.recognize ?? (async () => ({ data: { text: "", confidence: 0, blocks: null } })),
+      async terminate() {
+        calls.push("terminate");
+      },
+    };
+  }
+
+  it("AC-002: 初始化時 errorHandler 回報錯誤、createWorker 一直不結束 → recognize 失敗而不是卡住", async () => {
+    const engine = createTesseractEngine({
+      loader: async () => ({
+        createWorker: (_l: string, _o: number, options: Record<string, unknown>) => {
+          (options.errorHandler as (e: unknown) => void)("語言檔下載失敗（測試）");
+          return new Promise<never>(() => {});
+        },
+      }),
+    });
+    await expect(engine.recognize(fakeImage())).rejects.toThrow("語言檔下載失敗");
+  });
+
+  it("AC-002: 初始化逾時 → recognize 失敗", async () => {
+    const engine = createTesseractEngine({
+      initTimeoutMs: 20,
+      loader: async () => ({ createWorker: () => new Promise<never>(() => {}) }),
+    });
+    await expect(engine.recognize(fakeImage())).rejects.toThrow("逾時");
+  });
+
+  it("AC-002: 初始化途中取消 → 立刻結束；worker 之後才建立好也會被釋放", async () => {
+    const calls: string[] = [];
+    let resolveWorker: (w: ReturnType<typeof fakeWorker>) => void = () => {};
+    const engine = createTesseractEngine({
+      loader: async () => ({ createWorker: () => new Promise((resolve) => (resolveWorker = resolve)) }),
+    });
+    const controller = new AbortController();
+    const pending = engine.recognize(fakeImage(), { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 0));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    resolveWorker(fakeWorker(calls));
+    await waitFor(() => expect(calls).toEqual(["terminate"]));
+  });
+
+  it("AC-002: setParameters 失敗 → worker 仍被釋放", async () => {
+    const calls: string[] = [];
+    const engine = createTesseractEngine({
+      loader: async () => ({
+        createWorker: async () =>
+          fakeWorker(calls, {
+            setParameters: async () => {
+              throw new Error("參數設定失敗（測試）");
+            },
+          }),
+      }),
+    });
+    await expect(engine.recognize(fakeImage())).rejects.toThrow("參數設定失敗");
+    await waitFor(() => expect(calls).toEqual(["terminate"]));
+  });
+});
+
+describe("AC-002: Email 後一行的短字不會被接進網域（Codex 審查 #9）", () => {
+  it("AC-002: 完整 Email 下一行是 ceo → Email 不變，ceo 不會接上去", () => {
+    const parsed = parseCardHeuristic(["測試 王小明", "Email: test01@example.com", "ceo"].join("\n"));
+    expect(parsed.fields.email).toBe("test01@example.com");
+  });
+
+  it("AC-002: 網域尾碼真的被斷行（example.co ＋ m）→ 仍會接回", () => {
+    const parsed = parseCardHeuristic(["測試 王小明", "Email: test01@example.co", "m"].join("\n"));
+    expect(parsed.fields.email).toBe("test01@example.com");
+  });
+
+  it("AC-002: 網域在點號處斷行（example ＋ .com）→ 仍會接回", () => {
+    const parsed = parseCardHeuristic(["測試 王小明", "Email: test01@example", ".com"].join("\n"));
+    expect(parsed.fields.email).toBe("test01@example.com");
   });
 });

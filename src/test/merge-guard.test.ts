@@ -74,6 +74,23 @@ describe("AC-008: 品質門檻", () => {
     for (const line of testLines) expect(line).not.toMatch(/\|\|/);
   });
 
+  // Codex 交叉審查（2026-11-22）後補：continue-on-error 也會讓測試失敗不擋 CI
+  it("AC-008: CI 的 test job（含其中每個 step）沒有 continue-on-error，也沒有用 if 略過", () => {
+    const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8").replace(/\r\n/g, "\n");
+    const lines = ci.split("\n");
+    // 找出執行 npm test 的那個 job（jobs 底下縮排 2 格的 key），取到下一個同層 key 為止
+    const testLine = lines.findIndex((l) => /^\s*-?\s*run:\s*npm (run )?test\b/.test(l));
+    expect(testLine).toBeGreaterThan(0);
+    let start = testLine;
+    while (start > 0 && !/^  [A-Za-z0-9_-]+:\s*$/.test(lines[start]!)) start -= 1;
+    let end = testLine + 1;
+    while (end < lines.length && !/^  [A-Za-z0-9_-]+:\s*$/.test(lines[end]!) && !/^\S/.test(lines[end]!)) end += 1;
+    const job = lines.slice(start, end).map((l) => l.replace(/\s+#.*$/, ""));
+    expect(job[0]).toMatch(/^  test:/);
+    expect(job.filter((l) => /continue-on-error\s*:\s*(?!false\b)/.test(l))).toEqual([]);
+    expect(job.filter((l) => /^\s+(?:-\s+)?if\s*:/.test(l))).toEqual([]);
+  });
+
   it("AC-008: quality gate 依序執行 npm ci → typecheck → test → build → lint", () => {
     const gate = readFileSync(join(ROOT, "scripts/quality-gate.sh"), "utf8");
     const order = ["npm ci --legacy-peer-deps", "npm run typecheck", "npm test", "npm run build", "npm run lint"].map((cmd) => gate.indexOf(cmd));

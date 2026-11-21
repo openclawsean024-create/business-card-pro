@@ -285,3 +285,101 @@ describe("AC-005: syncContacts — pull、套用衝突結果、push", () => {
     expect(store().contacts.filter((c) => c.status === "active")).toHaveLength(20);
   });
 });
+
+// Codex 交叉審查（2026-11-22）後補的測試
+/** listConflicts 等待期間執行一段動作，模擬使用者在同步途中編輯 */
+class EditDuringSyncProvider extends MockGoogleContactsProvider {
+  duringListConflicts: Array<() => void> = [];
+  async listConflicts(local: Contact[]) {
+    const result = await super.listConflicts(local);
+    this.duringListConflicts.shift()?.();
+    return result;
+  }
+}
+
+describe("AC-005: 同步途中的本機編輯不會被舊資料覆寫（Codex 審查 #1）", () => {
+  it("AC-005: 等待 listConflicts 時使用者改了職稱 → 保留使用者的修改並列為衝突（本機勝）", async () => {
+    store().importContacts([contact({ title: "舊職稱" }, T0)]);
+    const id = store().contacts[0]!.id;
+    const provider = new EditDuringSyncProvider(
+      [person(1, { names: [{ displayName: "測試 王小明" }], emailAddresses: [{ value: "test01@example.com" }], phoneNumbers: [{ value: "0900-000-001" }], organizations: [{ name: "範例科技股份有限公司", title: "遠端職稱" }] }, T2)],
+      { lastSyncedAt: T1 },
+    );
+    provider.duringListConflicts.push(() => {
+      const c = store().contacts.find((x) => x.id === id)!;
+      expect(store().updateContact(id, { ...c.payload, title: "使用者剛改的職稱" }).ok).toBe(true);
+    });
+
+    const outcome = await syncContacts(provider, store);
+
+    expect(store().contacts.find((x) => x.id === id)!.payload.title).toBe("使用者剛改的職稱");
+    expect(outcome.updatedLocal).toBe(0);
+    expect(outcome.conflicts).toHaveLength(1);
+    expect(outcome.conflicts[0]).toMatchObject({ localId: id, winner: "local" });
+    expect(outcome.conflicts[0]!.discarded.title).toBe("遠端職稱");
+  });
+
+  it("AC-005: 本機資料在每次重新判定時都還在變 → 停止同步並回報，不套用任何變更", async () => {
+    store().importContacts([contact({ title: "舊職稱" }, T0)]);
+    const id = store().contacts[0]!.id;
+    const provider = new EditDuringSyncProvider([person(1, { emailAddresses: [{ value: "test01@example.com" }] }, T2)], { lastSyncedAt: T1 });
+    let n = 0;
+    provider.duringListConflicts = Array.from({ length: 10 }, () => () => {
+      n += 1;
+      const c = store().contacts.find((x) => x.id === id)!;
+      store().updateContact(id, { ...c.payload, notes: `編輯 ${n}` });
+    });
+
+    await expect(syncContacts(provider, store)).rejects.toThrow("持續變動");
+    expect(provider.lastSyncedAt).toBe(T1);
+    expect(store().contacts).toHaveLength(1);
+  });
+});
+
+describe("AC-005／AC-006: 以 remoteId 對應配對（Codex 審查 #8）", () => {
+  it("AC-005: 遠端只有姓名的聯絡人連續同步兩次 → 本機只有一筆", async () => {
+    const provider = new MockGoogleContactsProvider([
+      person(41, { phoneNumbers: undefined, emailAddresses: undefined }),
+    ]);
+    const first = await syncContacts(provider, store);
+    const second = await syncContacts(provider, store);
+
+    expect(first.pulled.imported).toBe(1);
+    expect(second.pulled.imported).toBe(0);
+    expect(store().contacts.filter((c) => c.status === "active")).toHaveLength(1);
+    expect(provider.snapshot()).toHaveLength(1);
+  });
+
+  it("AC-005: 本機只有姓名的聯絡人連續同步兩次 → 遠端只新增一次", async () => {
+    store().importContacts([contact({ phone: null, email: null, name: "測試 只有姓名" })]);
+    const provider = new MockGoogleContactsProvider();
+    const first = await syncContacts(provider, store);
+    const second = await syncContacts(provider, store);
+
+    expect(first.pushed.created).toBe(1);
+    expect(second.pushed.created).toBe(0);
+    expect(second.pulled.imported).toBe(0);
+    expect(provider.snapshot()).toHaveLength(1);
+    expect(store().contacts).toHaveLength(1);
+  });
+
+  it("AC-006: 反覆同步同一位無 Email／電話的遠端聯絡人，不會佔用多個免費層名額", async () => {
+    const provider = new MockGoogleContactsProvider([person(42, { phoneNumbers: undefined, emailAddresses: undefined })]);
+    for (let i = 0; i < 5; i++) await syncContacts(provider, store);
+    expect(store().contacts.filter((c) => c.status === "active")).toHaveLength(1);
+  });
+
+  it("AC-005: 已對應的聯絡人改了 Email 後仍配對同一筆（不重複新增）", async () => {
+    const provider = new MockGoogleContactsProvider([person(43)], { lastSyncedAt: null });
+    await syncContacts(provider, store);
+    const local = store().contacts[0]!;
+    store().updateContact(local.id, { ...local.payload, email: "changed43@example.com", phone: "02-0000-0043" });
+
+    const outcome = await syncContacts(provider, store);
+
+    expect(outcome.pulled.imported).toBe(0);
+    expect(outcome.pushed).toMatchObject({ created: 0, updated: 1 });
+    expect(store().contacts).toHaveLength(1);
+    expect(provider.snapshot()[0]!.emailAddresses).toEqual([{ value: "changed43@example.com" }]);
+  });
+});
